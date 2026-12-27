@@ -113,13 +113,7 @@ jobs:
           edit('src/main/java/ai/jev/resilience/metrics/ScreeningOutcome.java', [
            ('    SKIPPED_OVERSIZE("skipped_oversize"),', '    SKIPPED_OVERSIZE("skipped_oversize"),\n    /** The item passed through unscreened because every detector permit was in use. */\n    SKIPPED_SATURATED("skipped_saturated"),'),
           ])
-          edit('src/main/java/ai/jev/resilience/config/SemanticResilienceAutoConfiguration.java', [
-           ("    private static void validate(SemanticResilienceProperties properties) {", """    private static void validate(SemanticResilienceProperties properties) {
-              if (properties.getMaxConcurrentDetectorCalls() < 0) {
-                  throw new IllegalStateException(
-                          "resilience.semantic.max-concurrent-detector-calls must not be negative");
-              }"""),
-          ])
+          pass
           p=pathlib.Path('README.md'); s=p.read_text()
           s,n=re.subn(r"(?m)^(\| `resilience\.semantic\.max-payload-size`.*\n)", r"\1| `resilience.semantic.max-concurrent-detector-calls` | `0` | Maximum detector evaluations at once across all requests. `0` means no limit. When saturated, items pass through unscreened instead of queueing. |\n", s)
           assert n==1, ('readme property',n)
