@@ -1,0 +1,301 @@
+name: Apply detector limit
+on:
+  push:
+    branches: [feat/detector-concurrency-limit]
+    paths: [.github/workflows/apply-detector-limit.yml]
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/detector-concurrency-limit
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Apply patch
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          def edit(path, pairs):
+              p=pathlib.Path(path); s=p.read_text()
+              for old,new in pairs:
+                  assert s.count(old)==1, (path, old[:80], s.count(old))
+                  s=s.replace(old,new)
+              p.write_text(s)
+          aspect='src/main/java/ai/jev/resilience/aop/ReactiveSemanticCircuitBreakerAspect.java'
+          edit(aspect, [
+           ("import reactor.core.publisher.Mono;", "import reactor.core.publisher.Mono;\nimport reactor.core.publisher.SignalType;"),
+           ("import java.util.concurrent.atomic.AtomicLong;", "import java.util.concurrent.Semaphore;\nimport java.util.concurrent.atomic.AtomicBoolean;\nimport java.util.concurrent.atomic.AtomicLong;"),
+           ("    private final boolean inactive;", "    private final boolean inactive;\n    private final Semaphore detectorPermits;"),
+           ("        this.inactive = detector instanceof InactiveDetector;", """        this.inactive = detector instanceof InactiveDetector;
+                  int limit = properties.getMaxConcurrentDetectorCalls();
+                  if (limit < 0) {
+                      throw new IllegalArgumentException(
+                              "resilience.semantic.max-concurrent-detector-calls must not be negative");
+                  }
+                  this.detectorPermits = limit == 0 ? null : new Semaphore(limit);"""),
+           ("                        SemanticVerdict verdict = evaluation.verdict();", """                        SemanticVerdict verdict = evaluation.verdict();
+                          if (verdict == null) {
+                              record(ScreeningOutcome.SKIPPED_SATURATED, start);
+                              return Mono.just(item);
+                          }"""),
+          ])
+          p=pathlib.Path(aspect); s=p.read_text()
+          s2,n=re.subn(r"\.flatMap\(payload -> Mono\.defer\(\(\) -> detector\.evaluate\(payload, context\)\)\s*\.timeout\(timeout\)\s*\.switchIfEmpty\(Mono\.error\(new IllegalStateException\(\"Detector returned an empty verdict\"\)\)\)\s*\.map\(verdict -> new Evaluation\(payload, verdict\)\)\)", ".flatMap(payload -> admittedEvaluation(payload, context))", s)
+          assert n==1, n
+          methods='''    private Mono<Evaluation> admittedEvaluation(String payload, SemanticContext context) {
+              return Mono.defer(() -> {
+                  if (inactive || detectorPermits == null) {
+                      return detectorEvaluation(payload, context);
+                  }
+                  if (!detectorPermits.tryAcquire()) {
+                      return Mono.just(new Evaluation(payload, null));
+                  }
+                  AtomicBoolean released = new AtomicBoolean();
+                  Runnable release = () -> {
+                      if (released.compareAndSet(false, true)) {
+                          detectorPermits.release();
+                      }
+                  };
+                  // Materializing releases the permit before the verdict or error is forwarded
+                  // downstream. Cancellation releases through doFinally instead.
+                  return detectorEvaluation(payload, context)
+                          .materialize()
+                          .map(signal -> {
+                              release.run();
+                              return signal;
+                          })
+                          .dematerialize()
+                          .doFinally(signalType -> {
+                              if (signalType == SignalType.CANCEL) {
+                                  release.run();
+                              }
+                          });
+              });
+          }
+
+          private Mono<Evaluation> detectorEvaluation(String payload, SemanticContext context) {
+              return Mono.defer(() -> detector.evaluate(payload, context))
+                      .timeout(timeout)
+                      .switchIfEmpty(Mono.error(new IllegalStateException("Detector returned an empty verdict")))
+                      .map(verdict -> new Evaluation(payload, verdict));
+          }
+
+          '''
+          marker='    /** Never lets a metrics failure'
+          assert s2.count(marker)==1
+          s2=s2.replace(marker, methods+marker)
+          s2=s2.replace('    private record Evaluation', '    // A null verdict marks an item skipped because every detector permit was in use.\n    private record Evaluation')
+          p.write_text(s2)
+          edit('src/main/java/ai/jev/resilience/config/SemanticResilienceProperties.java', [
+           ("    private boolean observeOnly;", """    private boolean observeOnly;
+
+              /**
+               * Maximum detector evaluations allowed at once across all requests. Zero means no limit.
+               * When every permit is in use, further items pass through unscreened instead of queueing.
+               */
+              private int maxConcurrentDetectorCalls;"""),
+           ("    public int getMaxPayloadBytes() {", """    public int getMaxConcurrentDetectorCalls() {
+                  return maxConcurrentDetectorCalls;
+              }
+
+              public void setMaxConcurrentDetectorCalls(int maxConcurrentDetectorCalls) {
+                  this.maxConcurrentDetectorCalls = maxConcurrentDetectorCalls;
+              }
+
+              public int getMaxPayloadBytes() {"""),
+          ])
+          edit('src/main/java/ai/jev/resilience/metrics/ScreeningOutcome.java', [
+           ('    SKIPPED_OVERSIZE("skipped_oversize"),', '    SKIPPED_OVERSIZE("skipped_oversize"),\n    /** The item passed through unscreened because every detector permit was in use. */\n    SKIPPED_SATURATED("skipped_saturated"),'),
+          ])
+          edit('src/main/java/ai/jev/resilience/config/SemanticResilienceAutoConfiguration.java', [
+           ("    private static void validate(SemanticResilienceProperties properties) {", """    private static void validate(SemanticResilienceProperties properties) {
+              if (properties.getMaxConcurrentDetectorCalls() < 0) {
+                  throw new IllegalStateException(
+                          "resilience.semantic.max-concurrent-detector-calls must not be negative");
+              }"""),
+          ])
+          p=pathlib.Path('README.md'); s=p.read_text()
+          s,n=re.subn(r"(?m)^(\| `resilience\.semantic\.max-payload-bytes`.*\n)", r"\1| `resilience.semantic.max-concurrent-detector-calls` | `0` | Maximum detector evaluations at once across all requests. `0` means no limit. When saturated, items pass through unscreened instead of queueing. |\n", s)
+          assert n==1, ('readme property',n)
+          s=s.replace('`skipped_oversize`', '`skipped_oversize`, `skipped_saturated`', 1)
+          p.write_text(s)
+          pathlib.Path('src/test/java/ai/jev/resilience/DetectorConcurrencyLimitTest.java').write_text('''// SPDX-License-Identifier: MIT
+          package ai.jev.resilience;
+
+          import ai.jev.resilience.annotation.SemanticCircuitBreaker;
+          import ai.jev.resilience.aop.ReactiveSemanticCircuitBreakerAspect;
+          import ai.jev.resilience.config.SemanticResilienceProperties;
+          import ai.jev.resilience.detector.SemanticFailureDetector;
+          import ai.jev.resilience.detector.SemanticVerdict;
+          import ai.jev.resilience.metrics.ScreeningOutcome;
+          import com.fasterxml.jackson.databind.ObjectMapper;
+          import org.aspectj.lang.ProceedingJoinPoint;
+          import org.aspectj.lang.Signature;
+          import org.junit.jupiter.api.Test;
+          import reactor.core.Disposable;
+          import reactor.core.publisher.Flux;
+          import reactor.core.publisher.Mono;
+          import reactor.core.publisher.Sinks;
+          import reactor.test.StepVerifier;
+
+          import java.time.Duration;
+          import java.util.List;
+          import java.util.concurrent.CopyOnWriteArrayList;
+          import java.util.concurrent.atomic.AtomicInteger;
+
+          import static org.assertj.core.api.Assertions.assertThat;
+          import static org.assertj.core.api.Assertions.assertThatThrownBy;
+          import static org.mockito.Mockito.mock;
+          import static org.mockito.Mockito.when;
+
+          class DetectorConcurrencyLimitTest {
+              private final List<ScreeningOutcome> outcomes = new CopyOnWriteArrayList<>();
+
+              @Test
+              void saturatedItemPassesThroughWithoutCallingDetector() throws Throwable {
+                  Sinks.One<SemanticVerdict> first = Sinks.one();
+                  AtomicInteger calls = new AtomicInteger();
+                  ReactiveSemanticCircuitBreakerAspect aspect = aspect((payload, context) ->
+                          calls.incrementAndGet() == 1 ? first.asMono() : Mono.just(passed()), true);
+                  Disposable pending = mono(aspect, "first").subscribe();
+                  StepVerifier.create(mono(aspect, "second")).expectNext("second").verifyComplete();
+                  assertThat(calls).hasValue(1);
+                  assertThat(outcomes).containsExactly(ScreeningOutcome.SKIPPED_SATURATED);
+                  first.tryEmitValue(passed());
+                  pending.dispose();
+                  StepVerifier.create(mono(aspect, "third")).expectNext("third").verifyComplete();
+                  assertThat(calls).hasValue(2);
+              }
+
+              @Test
+              void cancellationReleasesPermit() throws Throwable {
+                  AtomicInteger calls = new AtomicInteger();
+                  ReactiveSemanticCircuitBreakerAspect aspect = aspect((payload, context) ->
+                          calls.incrementAndGet() == 1 ? Mono.never() : Mono.just(passed()), true);
+                  Disposable pending = mono(aspect, "first").subscribe();
+                  pending.dispose();
+                  StepVerifier.create(mono(aspect, "second")).expectNext("second").verifyComplete();
+                  assertThat(calls).hasValue(2);
+                  assertThat(outcomes).containsExactly(ScreeningOutcome.PASSED);
+              }
+
+              @Test
+              void permitIsReleasedBeforeVerdictReachesDownstream() throws Throwable {
+                  AtomicInteger calls = new AtomicInteger();
+                  ReactiveSemanticCircuitBreakerAspect aspect = aspect((payload, context) -> {
+                      calls.incrementAndGet();
+                      return Mono.just(passed());
+                  }, true);
+                  StepVerifier.create(mono(aspect, "first").flatMap(value -> monoUnchecked(aspect, "second")))
+                          .expectNext("second").verifyComplete();
+                  assertThat(calls).hasValue(2);
+                  assertThat(outcomes).containsExactly(ScreeningOutcome.PASSED, ScreeningOutcome.PASSED);
+              }
+
+              @Test
+              void errorAndTimeoutReleasePermit() throws Throwable {
+                  AtomicInteger calls = new AtomicInteger();
+                  ReactiveSemanticCircuitBreakerAspect aspect = aspect((payload, context) -> {
+                      int call = calls.incrementAndGet();
+                      if (call == 1) return Mono.error(new IllegalStateException("down"));
+                      if (call == 2) return Mono.never();
+                      return Mono.just(passed());
+                  }, true, Duration.ofMillis(20));
+                  StepVerifier.create(mono(aspect, "error")).expectNext("error").verifyComplete();
+                  StepVerifier.create(mono(aspect, "timeout")).expectNext("timeout").verifyComplete();
+                  StepVerifier.create(mono(aspect, "after")).expectNext("after").verifyComplete();
+                  assertThat(calls).hasValue(3);
+              }
+
+              @Test
+              void synchronousFluxItemsAreBothScreenedWithLimitOne() throws Throwable {
+                  AtomicInteger calls = new AtomicInteger();
+                  ReactiveSemanticCircuitBreakerAspect aspect = aspect((payload, context) -> {
+                      calls.incrementAndGet();
+                      return Mono.just(passed());
+                  }, true);
+                  StepVerifier.create(flux(aspect)).expectNext("one", "two").verifyComplete();
+                  assertThat(calls).hasValue(2);
+              }
+
+              @Test
+              void negativeLimitIsRejected() {
+                  SemanticResilienceProperties properties = new SemanticResilienceProperties();
+                  properties.setMaxConcurrentDetectorCalls(-1);
+                  assertThatThrownBy(() -> new ReactiveSemanticCircuitBreakerAspect(
+                          (payload, context) -> Mono.just(passed()), new ObjectMapper(), properties,
+                          Duration.ofSeconds(1)))
+                          .isInstanceOf(IllegalArgumentException.class)
+                          .hasMessageContaining("max-concurrent-detector-calls");
+              }
+
+              private ReactiveSemanticCircuitBreakerAspect aspect(SemanticFailureDetector detector, boolean failOpen) {
+                  return aspect(detector, failOpen, Duration.ofSeconds(5));
+              }
+
+              private ReactiveSemanticCircuitBreakerAspect aspect(SemanticFailureDetector detector, boolean failOpen,
+                                                                  Duration timeout) {
+                  SemanticResilienceProperties properties = new SemanticResilienceProperties();
+                  properties.setMaxConcurrentDetectorCalls(1);
+                  properties.setFailOpen(failOpen);
+                  return new ReactiveSemanticCircuitBreakerAspect(detector, new ObjectMapper(), properties,
+                          timeout, (outcome, duration) -> outcomes.add(outcome));
+              }
+
+              private SemanticVerdict passed() {
+                  return new SemanticVerdict(false, 0.1);
+              }
+
+              @SuppressWarnings("unchecked")
+              private Mono<String> mono(ReactiveSemanticCircuitBreakerAspect aspect, String value) throws Throwable {
+                  return (Mono<String>) aspect.around(joinPoint(Mono.just(value)), annotation());
+              }
+
+              private Mono<String> monoUnchecked(ReactiveSemanticCircuitBreakerAspect aspect, String value) {
+                  try {
+                      return mono(aspect, value);
+                  } catch (Throwable error) {
+                      return Mono.error(error);
+                  }
+              }
+
+              @SuppressWarnings("unchecked")
+              private Flux<String> flux(ReactiveSemanticCircuitBreakerAspect aspect) throws Throwable {
+                  return (Flux<String>) aspect.around(joinPoint(Flux.just("one", "two")), annotation());
+              }
+
+              private ProceedingJoinPoint joinPoint(Object result) throws Throwable {
+                  ProceedingJoinPoint joinPoint = mock(ProceedingJoinPoint.class);
+                  Signature signature = mock(Signature.class);
+                  when(signature.toLongString()).thenReturn("test");
+                  when(joinPoint.getSignature()).thenReturn(signature);
+                  when(joinPoint.proceed()).thenReturn(result);
+                  return joinPoint;
+              }
+
+              private SemanticCircuitBreaker annotation() {
+                  SemanticCircuitBreaker annotation = mock(SemanticCircuitBreaker.class);
+                  when(annotation.confidenceThreshold()).thenReturn(SemanticCircuitBreaker.INHERIT_THRESHOLD);
+                  return annotation;
+              }
+          }
+          ''')
+          PY
+      - name: Test
+        run: |
+          if [ -x ./mvnw ]; then ./mvnw -B test; else mvn -B test; fi
+      - name: Commit result
+        run: |
+          rm .github/workflows/apply-detector-limit.yml
+          git config user.name ShashankS1011
+          git config user.email ShashankS1011@users.noreply.github.com
+          git add -A
+          git diff --cached --stat
+          git commit -m "feat: bound concurrent detector calls"
+          git push origin HEAD:feat/detector-concurrency-limit
