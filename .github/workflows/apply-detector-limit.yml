@@ -100,7 +100,7 @@ jobs:
                * When every permit is in use, further items pass through unscreened instead of queueing.
                */
               private int maxConcurrentDetectorCalls;"""),
-           ("    public int getMaxPayloadBytes() {", """    public int getMaxConcurrentDetectorCalls() {
+           ("    public DataSize getMaxPayloadSize() {", """    public int getMaxConcurrentDetectorCalls() {
                   return maxConcurrentDetectorCalls;
               }
 
@@ -108,7 +108,7 @@ jobs:
                   this.maxConcurrentDetectorCalls = maxConcurrentDetectorCalls;
               }
 
-              public int getMaxPayloadBytes() {"""),
+              public DataSize getMaxPayloadSize() {"""),
           ])
           edit('src/main/java/ai/jev/resilience/metrics/ScreeningOutcome.java', [
            ('    SKIPPED_OVERSIZE("skipped_oversize"),', '    SKIPPED_OVERSIZE("skipped_oversize"),\n    /** The item passed through unscreened because every detector permit was in use. */\n    SKIPPED_SATURATED("skipped_saturated"),'),
@@ -121,7 +121,7 @@ jobs:
               }"""),
           ])
           p=pathlib.Path('README.md'); s=p.read_text()
-          s,n=re.subn(r"(?m)^(\| `resilience\.semantic\.max-payload-bytes`.*\n)", r"\1| `resilience.semantic.max-concurrent-detector-calls` | `0` | Maximum detector evaluations at once across all requests. `0` means no limit. When saturated, items pass through unscreened instead of queueing. |\n", s)
+          s,n=re.subn(r"(?m)^(\| `resilience\.semantic\.max-payload-size`.*\n)", r"\1| `resilience.semantic.max-concurrent-detector-calls` | `0` | Maximum detector evaluations at once across all requests. `0` means no limit. When saturated, items pass through unscreened instead of queueing. |\n", s)
           assert n==1, ('readme property',n)
           s=s.replace('`skipped_oversize`', '`skipped_oversize`, `skipped_saturated`', 1)
           p.write_text(s)
